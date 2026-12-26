@@ -2,6 +2,6 @@
   "backend": "arcface_r50",
   "model": "yunet+w600k_r50",
   "embedding_dim": 512,
-  "indexed_people": 562,
+  "indexed_people": 11330,
   "total_people_in_db": 11381
 }
