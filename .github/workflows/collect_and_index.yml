@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       new_people:
-        description: "Number of NEW entertainment people (all professions & countries) to collect"
+        description: "Number of NEW entertainment people (with TMDB portraits) to collect"
         required: false
-        default: "500"
+        default: "1000"
         type: string
       use_export:
         description: "Use TMDB Daily Person Export (public database)"
@@ -18,6 +18,11 @@ on:
         required: false
         default: true
         type: boolean
+      index_limit:
+        description: "Max new faces to index this run (0 = all unindexed)"
+        required: false
+        default: "0"
+        type: string
 
 permissions:
   contents: write
@@ -43,36 +48,36 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Restore cached TMDB export & portrait photos
+      - name: Restore cached TMDB export & ONNX models
         uses: actions/cache@v4
         with:
           path: |
             data/person_ids_export.json.gz
-            data/faces
-          key: ent-faces-${{ github.run_id }}
+            data/models
+          key: ent-models-v2-${{ github.run_id }}
           restore-keys: |
-            ent-faces-
+            ent-models-v2-
 
-      - name: Install headless dependencies
+      - name: Install headless dependencies (fast, no C++ compilation)
         run: |
           python -m pip install --upgrade pip
-          pip install requests python-dotenv numpy Pillow opencv-python-headless insightface onnxruntime
+          pip install requests python-dotenv numpy Pillow opencv-python-headless onnxruntime
 
-      - name: Collect global entertainment people & portraits
+      - name: Collect global entertainment people (TMDB Public API + Daily Export)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
         run: |
-          ARGS="--count ${{ inputs.new_people || '500' }} --download-photos --workers 16"
+          ARGS="--count ${{ inputs.new_people || '1000' }} --workers 20"
           if [ "${{ inputs.use_export }}" = "true" ]; then
             ARGS="${ARGS} --use-export"
           fi
           python collector.py ${ARGS}
 
-      - name: Build / update ArcFace embedding index
+      - name: Build / update 512-D ArcFace embedding index (super-fast in-memory pipeline)
         if: ${{ inputs.build_face_index == true }}
         run: |
-          python face_indexer.py
+          python face_indexer.py --in-memory --workers 28 --batch-size 64 --checkpoint-every 1000 --limit "${{ inputs.index_limit || '0' }}"
 
       - name: Commit & push updated people.json & face index
         run: |

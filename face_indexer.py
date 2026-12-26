@@ -1,22 +1,22 @@
 """
-Entertainment Industry Face Recognition — Super-Fast Batched 512-D ArcFace Indexer
+Entertainment Industry Face Recognition — Super-Fast Overlapped Pipeline 512-D ArcFace Indexer
 
-Reads portraits from `data/faces/*.jpg` (auto-downloading missing portraits from
-`profile_url` in `data/people.json`) and extracts L2-normalized 512-D ArcFace ResNet-50
-embeddings (`w600k_r50.onnx` + YuNet 5-point alignment) using:
-  - Stage 1: Multi-threaded parallel download + decode + lock-free thread-local YuNet alignment
-  - Stage 2: TRUE batched ONNX Runtime forward pass (`batch_size=32`) for 5x-10x faster indexing
+Extracts L2-normalized 512-D ArcFace ResNet-50 embeddings (`w600k_r50.onnx` + YuNet 5-point
+alignment) using a TRUE overlapped Producer-Consumer pipeline:
+  - Producers (24-32 threads): Download/read portrait + decode + thread-local YuNet alignment
+  - Consumer (main thread)   : Continuously runs batched 512-D ArcFace ONNX inference
+                               while producers fetch & align the next batches simultaneously!
+
+Supports `--in-memory` mode (zero disk writes for portraits — ideal for GitHub Actions).
 
 Saves:
   - data/face_index.npz       : L2-normalized embedding matrix (N x 512, float32) + tmdb_ids
   - data/face_index_meta.json : Index stats, backend & metadata
 
-Incremental & resumable: skips people who are already indexed unless `--rebuild` is passed.
-
 Usage:
   python face_indexer.py
-  python face_indexer.py --limit 1000 --batch-size 32 --workers 20
-  python face_indexer.py --rebuild
+  python face_indexer.py --in-memory --workers 28 --batch-size 64
+  python face_indexer.py --limit 1000 --rebuild
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from pathlib import Path
+import queue
+import threading
 import time
 from typing import Any
 
@@ -43,6 +45,8 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("entface.indexer")
+
+_SENTINEL = None
 
 
 def load_face_analyzer(
@@ -99,9 +103,11 @@ def build_index(
     model_name: str = "w600k_r50",
     rebuild: bool = False,
     limit: int = 0,
-    workers: int = 20,
-    batch_size: int = 32,
+    workers: int = 24,
+    batch_size: int = 64,
+    checkpoint_every: int = 1000,
     download_missing: bool = True,
+    in_memory: bool = False,
 ) -> dict[str, Any]:
     people_path = data_dir / "people.json"
     faces_dir = data_dir / "faces"
@@ -148,7 +154,8 @@ def build_index(
         return {"indexed_people": 0}
 
     engine = load_face_analyzer(model_name=model_name, data_dir=data_dir)
-    faces_dir.mkdir(parents=True, exist_ok=True)
+    if not in_memory:
+        faces_dir.mkdir(parents=True, exist_ok=True)
 
     session = requests.Session()
     session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EntFaceRec/1.0"})
@@ -157,7 +164,12 @@ def build_index(
     session.mount("https://", adapter)
     session.mount("http://", adapter)
 
-    def _prep_one(item: tuple[int, Path, str, str | None]) -> tuple[int, np.ndarray | None]:
+    out_q: queue.Queue[tuple[int, np.ndarray | None] | None] = queue.Queue(maxsize=max(batch_size * 4, 256))
+    stop_event = threading.Event()
+
+    def _prep_one(item: tuple[int, Path, str, str | None]) -> None:
+        if stop_event.is_set():
+            return
         tid, photo_path, _name, url = item
         img: np.ndarray | None = None
         if photo_path.exists() and photo_path.stat().st_size > 0:
@@ -166,64 +178,101 @@ def build_index(
             try:
                 resp = session.get(url, timeout=15)
                 if resp.status_code == 200 and resp.content:
-                    photo_path.write_bytes(resp.content)
+                    if not in_memory:
+                        photo_path.write_bytes(resp.content)
                     img = cv2.imdecode(np.frombuffer(resp.content, dtype=np.uint8), cv2.IMREAD_COLOR)
             except requests.RequestException:
-                return tid, None
-        if img is None:
-            return tid, None
-        aligned = engine.align_largest_face_112(img)
-        return tid, aligned
+                img = None
+        aligned = engine.align_largest_face_112(img) if img is not None else None
+        out_q.put((tid, aligned))
+
+    def _producer_runner() -> None:
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_prep_one, candidates))
+        finally:
+            out_q.put(_SENTINEL)
 
     t0 = time.perf_counter()
-    chunk_size = max(batch_size * 8, 256)
     added = 0
     no_face = 0
     processed = 0
+    since_checkpoint = 0
 
     log.info(
-        "Indexing %d portraits with 512-D ArcFace (workers=%d, batch_size=%d)...",
+        "Super-fast indexing %d portraits (workers=%d, batch_size=%d, in_memory=%s)...",
         len(candidates),
         workers,
         batch_size,
+        in_memory,
     )
 
+    prod_thread = threading.Thread(target=_producer_runner, daemon=True)
+    prod_thread.start()
+
+    batch_ids: list[int] = []
+    batch_crops: list[np.ndarray] = []
+
+    def _flush_batch() -> None:
+        nonlocal added, since_checkpoint
+        if not batch_crops:
+            return
+        embs = engine.embed_aligned_batch(batch_crops, use_flip_tta=False, batch_size=batch_size)
+        for tid, emb in zip(batch_ids, embs):
+            existing_map[tid] = emb
+            added += 1
+            since_checkpoint += 1
+        batch_ids.clear()
+        batch_crops.clear()
+
+        if since_checkpoint >= checkpoint_every:
+            _save_index(index_npz, index_meta, existing_map, len(people))
+            since_checkpoint = 0
+            elapsed = max(0.01, time.perf_counter() - t0)
+            log.info(
+                "[%d/%d] Checkpoint saved | Indexed: %d (no-face: %d) | %.1f img/s | Total: %d",
+                processed,
+                len(candidates),
+                added,
+                no_face,
+                processed / elapsed,
+                len(existing_map),
+            )
+
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(0, len(candidates), chunk_size):
-                chunk = candidates[start : start + chunk_size]
-                aligned_ids: list[int] = []
-                aligned_crops: list[np.ndarray] = []
+        while True:
+            item = out_q.get()
+            if item is _SENTINEL:
+                break
+            tid, crop = item
+            processed += 1
+            if crop is None:
+                no_face += 1
+            else:
+                batch_ids.append(tid)
+                batch_crops.append(crop)
+                if len(batch_crops) >= batch_size:
+                    _flush_batch()
 
-                for tid, crop in pool.map(_prep_one, chunk):
-                    processed += 1
-                    if crop is None:
-                        no_face += 1
-                    else:
-                        aligned_ids.append(tid)
-                        aligned_crops.append(crop)
-
-                if aligned_crops:
-                    embs = engine.embed_aligned_batch(aligned_crops, use_flip_tta=False, batch_size=batch_size)
-                    for tid, emb in zip(aligned_ids, embs):
-                        existing_map[tid] = emb
-                        added += 1
-
+            if processed % 250 == 0 and since_checkpoint < checkpoint_every:
                 elapsed = max(0.01, time.perf_counter() - t0)
-                rate = processed / elapsed
                 log.info(
                     "[%d/%d] Indexed %d new faces (no-face: %d) | %.1f img/s | Total: %d",
                     processed,
                     len(candidates),
                     added,
                     no_face,
-                    rate,
+                    processed / elapsed,
                     len(existing_map),
                 )
-                if existing_map:
-                    _save_index(index_npz, index_meta, existing_map, len(people))
+
+        _flush_batch()
     except KeyboardInterrupt:
+        stop_event.set()
+        _flush_batch()
         log.warning("Interrupted — saving progress (%d indexed faces)...", len(existing_map))
+    finally:
+        prod_thread.join(timeout=5)
 
     if not existing_map:
         log.warning("No face embeddings extracted. Make sure portraits exist in %s.", faces_dir)
@@ -242,12 +291,14 @@ def build_index(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build fast batched 512-D ArcFace embedding index.")
+    parser = argparse.ArgumentParser(description="Build super-fast overlapped 512-D ArcFace embedding index.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"), help="Data folder (default: ./data).")
     parser.add_argument("--model", type=str, default="w600k_r50", help="ArcFace ONNX model (default: w600k_r50).")
     parser.add_argument("--limit", type=int, default=0, help="Max new people to index in this run (0 = all).")
-    parser.add_argument("--workers", type=int, default=20, help="Parallel download+alignment threads (default: 20).")
-    parser.add_argument("--batch-size", type=int, default=32, help="ONNX ArcFace batch size (default: 32).")
+    parser.add_argument("--workers", type=int, default=24, help="Parallel download+alignment threads (default: 24).")
+    parser.add_argument("--batch-size", type=int, default=64, help="ONNX ArcFace batch size (default: 64).")
+    parser.add_argument("--checkpoint-every", type=int, default=1000, help="Save .npz checkpoint every N faces (default: 1000).")
+    parser.add_argument("--in-memory", action="store_true", help="Stream portraits in RAM without saving data/faces/*.jpg (fastest for GitHub Actions).")
     parser.add_argument("--no-download", action="store_true", help="Only index already-downloaded data/faces/*.jpg files.")
     parser.add_argument("--rebuild", action="store_true", help="Recompute all embeddings from scratch.")
     args = parser.parse_args()
@@ -256,9 +307,11 @@ def main() -> None:
         model_name=args.model,
         rebuild=args.rebuild,
         limit=max(0, args.limit),
-        workers=max(1, min(32, args.workers)),
+        workers=max(1, min(48, args.workers)),
         batch_size=max(1, min(128, args.batch_size)),
+        checkpoint_every=max(100, args.checkpoint_every),
         download_missing=not args.no_download,
+        in_memory=args.in_memory,
     )
 
 
