@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 import cv2
 import numpy as np
+import requests
 
 from face_indexer import load_face_analyzer
 
@@ -235,8 +236,31 @@ class EntertainmentFaceRecognizer:
             )
         return canvas
 
-    def recognize_image_file(self, image_path: Path) -> tuple[np.ndarray, list[FaceMatch]]:
-        img = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    def recognize_image_url(self, image_url: str) -> tuple[np.ndarray, list[FaceMatch]]:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        resp = requests.get(image_url, headers=headers, timeout=30)
+        resp.raise_for_status()
+        if not resp.content:
+            raise ValueError(f"Empty image response from URL: {image_url}")
+        buf = np.frombuffer(resp.content, dtype=np.uint8)
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError(f"Could not decode image from URL: {image_url}")
+        matches = self.recognize_frame(img)
+        annotated = self.annotate_image(img, matches)
+        return annotated, matches
+
+    def recognize_image_file(self, image_path: Path | str) -> tuple[np.ndarray, list[FaceMatch]]:
+        raw_str = str(image_path).strip()
+        if raw_str.lower().startswith(("http://", "https://")):
+            return self.recognize_image_url(raw_str)
+        img = cv2.imdecode(np.fromfile(raw_str, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError(f"Could not read image: {image_path}")
         matches = self.recognize_frame(img)
@@ -322,12 +346,32 @@ class EntertainmentFaceRecognizer:
             ]
             log.info("Downloading online video via yt-dlp: %s", url)
             proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                raise RuntimeError(f"yt-dlp failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            files = list(Path(tmp_dir).glob("video.*")) if proc.returncode == 0 else []
 
-            files = list(Path(tmp_dir).glob("video.*"))
             if not files:
-                raise RuntimeError("yt-dlp did not produce a video file.")
+                # Direct HTTP download fallback for raw video URLs (.mp4, .webm, .mov, etc.)
+                try:
+                    resp = requests.get(
+                        url,
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EntFaceRec/1.0"},
+                        stream=True,
+                        timeout=60,
+                    )
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status_code == 200 and ("video" in ctype or "octet-stream" in ctype):
+                        direct_path = Path(tmp_dir) / "video.mp4"
+                        with direct_path.open("wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=1024 * 256):
+                                if chunk:
+                                    fh.write(chunk)
+                        if direct_path.stat().st_size > 0:
+                            files = [direct_path]
+                except requests.RequestException:
+                    pass
+
+            if not files:
+                err_msg = proc.stderr.strip() or proc.stdout.strip() or "Could not download video."
+                raise RuntimeError(f"Online video download failed: {err_msg}")
             return self.recognize_video_file(
                 files[0],
                 sample_interval_sec=sample_interval_sec,
@@ -340,7 +384,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Recognize entertainment industry people in images or videos.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"), help="Data folder (default: ./data).")
     parser.add_argument("--threshold", type=float, default=0.42, help="Cosine similarity threshold (default: 0.42).")
-    parser.add_argument("--image", type=Path, default=None, help="Path to an image/screenshot.")
+    parser.add_argument("--image", type=str, default=None, help="Path or online URL (http/https) to an image/screenshot.")
     parser.add_argument("--video", type=Path, default=None, help="Path to an offline local video.")
     parser.add_argument("--url", type=str, default=None, help="Online video URL (YouTube, Vimeo, direct URL).")
     parser.add_argument("--interval", type=float, default=2.0, help="Frame sampling interval in seconds (default: 2.0).")
@@ -350,9 +394,10 @@ def main() -> None:
 
     if args.image:
         _annotated, matches = rec.recognize_image_file(args.image)
+        if not matches:
+            print("No faces detected in this image.")
         for i, m in enumerate(matches, start=1):
-            works = ", ".join(w["title"] for w in m.top_works[:3])
-            print(f"[{i}] {m.name} | {m.profession} | {m.country} | {m.confidence:.1f}% | Works: {works}")
+            print(f"[{i}] {m.name} | {m.profession} | {m.country} | {m.confidence:.1f}% | TMDB: {m.tmdb_id} | IMDb: {m.imdb_id}")
     elif args.video:
         people = rec.recognize_video_file(args.video, sample_interval_sec=args.interval)
         for i, p in enumerate(people, start=1):
