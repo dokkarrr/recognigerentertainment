@@ -1,14 +1,21 @@
 """
-Entertainment Industry Face Recognition — Image, Offline Video & Online Video Recognizer
+Entertainment Industry Face Recognition — Advanced 512-D ArcFace Image & Video Recognizer
 
 Recognizes entertainment industry professionals (actors, actresses, directors, writers, etc.)
 in:
-  1. Photos / screenshots (.jpg, .png, .webp, .bmp)
+  1. Local photos / screenshots AND online image URLs (.jpg, .png, .webp, .bmp)
   2. Offline local videos (.mp4, .mkv, .avi, .mov, .webm)
-  3. Online video URLs (YouTube, Vimeo, social clips, direct URLs via yt-dlp)
+  3. Online video URLs (YouTube, Vimeo, direct MP4 URLs, and HLS .m3u8 streams)
+
+Advanced Matching Features:
+  - YuNet 5-point landmark alignment + 512-D ArcFace ResNet-50 (`w600k_r50.onnx`) + flip TTA
+  - Small-face ROI upscaling & anatomical geometry + sharpness quality scoring
+  - Vectorized top-K cosine similarity + cohort hubness rejection & distinct-person margin checks
+  - Multi-frame face clustering + quality-weighted 512-D ArcFace centroid matching for videos
+  - Direct parallel HLS (.m3u8) segment sampling (no need to download full videos)
 
 Usage:
-  python recognizer.py --image screenshot.jpg
+  python recognizer.py --image "https://example.com/photo.jpg"
   python recognizer.py --video clip.mp4 --interval 2.0
   python recognizer.py --url "https://www.youtube.com/watch?v=..." --interval 2.0
 """
@@ -16,11 +23,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 import json
 import logging
+import os
+import re
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -28,6 +39,7 @@ import cv2
 import numpy as np
 import requests
 
+from face_engine import EMBEDDING_DIM, FaceEngine
 from face_indexer import load_face_analyzer
 
 logging.basicConfig(
@@ -36,6 +48,19 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("entface.recognizer")
+
+# Cohort & margin thresholds tuned for 512-D ArcFace (w600k_r50)
+HARD_MIN_SIM = 0.34
+STRONG_MARGIN = 0.045
+MIN_DISTINCT_MARGIN = 0.025
+MAX_HUBNESS_BG10 = 0.48
+MIN_COHORT_LIFT = 0.08
+VIDEO_MIN_COHORT_LIFT = 0.11
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 @dataclass
@@ -74,23 +99,29 @@ def format_timestamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
+def _l2_normalize(vec: np.ndarray) -> np.ndarray:
+    v = np.asarray(vec, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(v))
+    return v / norm if norm > 1e-12 else v
+
+
 class EntertainmentFaceRecognizer:
-    """Fast cosine-similarity matcher over normalized 512-D ArcFace embeddings."""
+    """Fast vectorized 512-D ArcFace matcher with cohort hubness filtering & video clustering."""
 
     def __init__(
         self,
         data_dir: Path = Path("data"),
-        threshold: float = 0.42,
-        model_name: str = "buffalo_l",
+        threshold: float = 0.40,
+        model_name: str = "w600k_r50",
     ):
         self.data_dir = data_dir
         self.threshold = threshold
         self.model_name = model_name
-        self._analyzer: Any = None
+        self._analyzer: FaceEngine | None = None
 
         self.people_by_id: dict[int, dict[str, Any]] = {}
         self.tmdb_ids: np.ndarray = np.empty((0,), dtype=np.int64)
-        self.embeddings: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self.embeddings: np.ndarray = np.empty((0, EMBEDDING_DIM), dtype=np.float32)
         self.index_backend: str | None = None
         self.reload_index()
 
@@ -145,14 +176,15 @@ class EntertainmentFaceRecognizer:
             self.tmdb_ids = loaded["tmdb_ids"].astype(np.int64)
             self.embeddings = loaded["embeddings"].astype(np.float32)
             log.info(
-                "Loaded face index: %d people ready for recognition (%s).",
+                "Loaded face index: %d people ready for recognition (%s, %d-D).",
                 len(self.tmdb_ids),
-                self.index_backend or "default",
+                self.index_backend or "arcface_r50",
+                self.embeddings.shape[1] if self.embeddings.ndim == 2 else 0,
             )
         else:
             log.warning("Face index %s not found yet. Run face_indexer.py first.", index_npz)
 
-    def _ensure_analyzer(self) -> Any:
+    def _ensure_analyzer(self) -> FaceEngine:
         if self._analyzer is None:
             self._analyzer = load_face_analyzer(
                 model_name=self.model_name,
@@ -161,59 +193,88 @@ class EntertainmentFaceRecognizer:
             )
         return self._analyzer
 
-    def match_embedding(self, normed_emb: np.ndarray) -> tuple[int | None, float]:
+    def match_embedding(
+        self,
+        normed_emb: np.ndarray,
+        min_cohort_lift: float = MIN_COHORT_LIFT,
+    ) -> tuple[int | None, float]:
+        """
+        Vectorized top-K cosine similarity with cohort hubness collapse rejection
+        and distinct-person margin verification.
+        """
         if len(self.embeddings) == 0:
             return None, 0.0
-        emb = normed_emb.astype(np.float32)
-        if self.embeddings.shape[1] != emb.shape[0]:
+        emb = _l2_normalize(normed_emb)
+        if self.embeddings.ndim != 2 or self.embeddings.shape[1] != emb.shape[0]:
             return None, 0.0
-        scores = self.embeddings @ emb
-        best_idx = int(np.argmax(scores))
-        best_score = float(scores[best_idx])
-        eff_threshold = min(self.threshold, 0.36) if self.index_backend == "opencv_sface" else self.threshold
-        if best_score >= eff_threshold:
-            return int(self.tmdb_ids[best_idx]), best_score
-        return None, best_score
 
-    def recognize_frame(self, bgr_image: np.ndarray) -> list[FaceMatch]:
+        sims = self.embeddings @ emb
+        k_probe = min(len(sims), 15)
+        if k_probe < len(sims):
+            part_idx = np.argpartition(sims, -k_probe)[-k_probe:]
+        else:
+            part_idx = np.arange(len(sims))
+        sorted_idx = part_idx[np.argsort(sims[part_idx])[::-1]]
+
+        top1_idx = int(sorted_idx[0])
+        top1_s = float(sims[top1_idx])
+        top2_s = float(sims[int(sorted_idx[1])]) if len(sorted_idx) > 1 else 0.0
+        bg_slice = sims[sorted_idx[1 : min(11, len(sorted_idx))]]
+        bg10 = float(np.mean(bg_slice)) if len(bg_slice) > 0 else 0.0
+
+        margin = top1_s - top2_s
+        lift = top1_s - bg10
+
+        # Reject non-face / misaligned hubness collapse
+        if len(bg_slice) >= 5 and bg10 >= MAX_HUBNESS_BG10:
+            return None, 0.0
+
+        # Standard threshold or strong-margin rescue near threshold
+        passes_sim = top1_s >= self.threshold or (
+            top1_s >= HARD_MIN_SIM and margin >= STRONG_MARGIN and lift >= min_cohort_lift + 0.04
+        )
+        passes_margin = len(sorted_idx) < 2 or margin >= MIN_DISTINCT_MARGIN or top1_s >= 0.65
+        passes_lift = len(bg_slice) < 3 or lift >= min_cohort_lift
+
+        if passes_sim and passes_margin and passes_lift:
+            return int(self.tmdb_ids[top1_idx]), top1_s
+        return None, top1_s
+
+    def _build_face_match(self, tid: int | None, score: float, bbox: tuple[int, int, int, int]) -> FaceMatch:
+        if tid is not None and tid in self.people_by_id:
+            p = self.people_by_id[tid]
+            face_file = self.data_dir / "faces" / f"{tid}.jpg"
+            local_photo = p.get("local_photo") or (str(face_file) if face_file.exists() else None)
+            return FaceMatch(
+                tmdb_id=tid,
+                name=p.get("name", "Unknown"),
+                profession=p.get("profession", "Entertainment"),
+                country=p.get("country", "Unknown"),
+                imdb_id=p.get("imdb_id"),
+                confidence=round(score * 100.0, 1),
+                bbox=bbox,
+                profile_url=p.get("profile_url"),
+                local_photo=local_photo,
+                top_works=p.get("top_works", []),
+            )
+        return FaceMatch(
+            tmdb_id=None,
+            name="Unknown Person",
+            profession="N/A",
+            country="N/A",
+            imdb_id=None,
+            confidence=round(max(0.0, score) * 100.0, 1),
+            bbox=bbox,
+        )
+
+    def recognize_frame(self, bgr_image: np.ndarray, use_flip_tta: bool = True) -> list[FaceMatch]:
         analyzer = self._ensure_analyzer()
-        faces = analyzer.get(bgr_image)
+        faces = analyzer.get(bgr_image, use_flip_tta=use_flip_tta)
         matches: list[FaceMatch] = []
-
         for face in faces:
             x1, y1, x2, y2 = [int(v) for v in face.bbox]
             tid, score = self.match_embedding(face.normed_embedding)
-            if tid is not None and tid in self.people_by_id:
-                p = self.people_by_id[tid]
-                face_file = self.data_dir / "faces" / f"{tid}.jpg"
-                local_photo = p.get("local_photo") or (str(face_file) if face_file.exists() else None)
-                matches.append(
-                    FaceMatch(
-                        tmdb_id=tid,
-                        name=p.get("name", "Unknown"),
-                        profession=p.get("profession", "Entertainment"),
-                        country=p.get("country", "Unknown"),
-                        imdb_id=p.get("imdb_id"),
-                        confidence=round(score * 100.0, 1),
-                        bbox=(x1, y1, x2, y2),
-                        profile_url=p.get("profile_url"),
-                        local_photo=local_photo,
-                        top_works=p.get("top_works", []),
-                    )
-                )
-            else:
-                matches.append(
-                    FaceMatch(
-                        tmdb_id=None,
-                        name="Unknown Person",
-                        profession="N/A",
-                        country="N/A",
-                        imdb_id=None,
-                        confidence=round(max(0.0, score) * 100.0, 1),
-                        bbox=(x1, y1, x2, y2),
-                    )
-                )
-
+            matches.append(self._build_face_match(tid, score, (x1, y1, x2, y2)))
         matches.sort(key=lambda m: (m.tmdb_id is not None, m.confidence), reverse=True)
         return matches
 
@@ -242,10 +303,7 @@ class EntertainmentFaceRecognizer:
 
     def recognize_image_url(self, image_url: str) -> tuple[np.ndarray, list[FaceMatch]]:
         headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": UA,
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
         resp = requests.get(image_url, headers=headers, timeout=30)
@@ -256,7 +314,7 @@ class EntertainmentFaceRecognizer:
         img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError(f"Could not decode image from URL: {image_url}")
-        matches = self.recognize_frame(img)
+        matches = self.recognize_frame(img, use_flip_tta=True)
         annotated = self.annotate_image(img, matches)
         return annotated, matches
 
@@ -267,9 +325,71 @@ class EntertainmentFaceRecognizer:
         img = cv2.imdecode(np.fromfile(raw_str, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError(f"Could not read image: {image_path}")
-        matches = self.recognize_frame(img)
+        matches = self.recognize_frame(img, use_flip_tta=True)
         annotated = self.annotate_image(img, matches)
         return annotated, matches
+
+    def _cluster_and_match_video_faces(
+        self,
+        observations: list[tuple[float, np.ndarray, float]],
+    ) -> list[VideoPersonAppearance]:
+        """
+        Clusters detected video faces by 512-D cosine similarity (>= 0.50) and identifies
+        each cluster via its quality-weighted ArcFace centroid for high-accuracy video matching.
+        """
+        clusters: list[dict[str, Any]] = []
+        for ts, emb, quality in observations:
+            best_cl = None
+            best_sim = 0.0
+            for cl in clusters:
+                sim = float(np.dot(cl["centroid"], emb))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_cl = cl
+            if best_cl is not None and best_sim >= 0.50:
+                best_cl["embs"].append(emb)
+                best_cl["weights"].append(max(0.1, quality))
+                best_cl["timestamps"].append(ts)
+                w = np.array(best_cl["weights"], dtype=np.float32)[:, None]
+                best_cl["centroid"] = _l2_normalize(np.sum(np.stack(best_cl["embs"]) * w, axis=0))
+            else:
+                clusters.append({
+                    "embs": [emb],
+                    "weights": [max(0.1, quality)],
+                    "timestamps": [ts],
+                    "centroid": emb.copy(),
+                })
+
+        found: dict[int, VideoPersonAppearance] = {}
+        for cl in clusters:
+            tid, score = self.match_embedding(cl["centroid"], min_cohort_lift=VIDEO_MIN_COHORT_LIFT)
+            if tid is None or tid not in self.people_by_id:
+                continue
+            p = self.people_by_id[tid]
+            face_file = self.data_dir / "faces" / f"{tid}.jpg"
+            local_photo = p.get("local_photo") or (str(face_file) if face_file.exists() else None)
+            conf = round(score * 100.0, 1)
+            prev = found.get(tid)
+            if prev is None:
+                found[tid] = VideoPersonAppearance(
+                    tmdb_id=tid,
+                    name=p.get("name", "Unknown"),
+                    profession=p.get("profession", "Entertainment"),
+                    country=p.get("country", "Unknown"),
+                    imdb_id=p.get("imdb_id"),
+                    best_confidence=conf,
+                    appearances=len(cl["timestamps"]),
+                    timestamps_sec=sorted(cl["timestamps"]),
+                    profile_url=p.get("profile_url"),
+                    local_photo=local_photo,
+                    top_works=p.get("top_works", []),
+                )
+            else:
+                prev.appearances += len(cl["timestamps"])
+                prev.best_confidence = max(prev.best_confidence, conf)
+                prev.timestamps_sec = sorted(prev.timestamps_sec + cl["timestamps"])
+
+        return sorted(found.values(), key=lambda x: (x.appearances, x.best_confidence), reverse=True)
 
     def recognize_video_file(
         self,
@@ -282,11 +402,12 @@ class EntertainmentFaceRecognizer:
         if not cap.isOpened():
             raise ValueError(f"Could not open video: {video_path}")
 
+        analyzer = self._ensure_analyzer()
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         step = max(1, int(round(fps * sample_interval_sec)))
 
-        found: dict[int, VideoPersonAppearance] = {}
+        observations: list[tuple[float, np.ndarray, float]] = []
         frame_idx = 0
 
         try:
@@ -298,28 +419,8 @@ class EntertainmentFaceRecognizer:
                     break
                 if frame_idx % step == 0:
                     ts = frame_idx / fps
-                    for m in self.recognize_frame(frame):
-                        if m.tmdb_id is None:
-                            continue
-                        prev = found.get(m.tmdb_id)
-                        if prev is None:
-                            found[m.tmdb_id] = VideoPersonAppearance(
-                                tmdb_id=m.tmdb_id,
-                                name=m.name,
-                                profession=m.profession,
-                                country=m.country,
-                                imdb_id=m.imdb_id,
-                                best_confidence=m.confidence,
-                                appearances=1,
-                                timestamps_sec=[ts],
-                                profile_url=m.profile_url,
-                                local_photo=m.local_photo,
-                                top_works=m.top_works,
-                            )
-                        else:
-                            prev.appearances += 1
-                            prev.best_confidence = max(prev.best_confidence, m.confidence)
-                            prev.timestamps_sec.append(ts)
+                    for face in analyzer.get(frame, use_flip_tta=True):
+                        observations.append((ts, face.normed_embedding, face.quality))
                     if progress_cb and total_frames > 0:
                         progress_cb(min(frame_idx, total_frames), total_frames)
                 frame_idx += 1
@@ -328,8 +429,83 @@ class EntertainmentFaceRecognizer:
             if progress_cb and total_frames > 0:
                 progress_cb(total_frames, total_frames)
 
-        results = sorted(found.values(), key=lambda x: (x.appearances, x.best_confidence), reverse=True)
-        return results
+        return self._cluster_and_match_video_faces(observations)
+
+    def _sample_hls_frames(self, m3u8_url: str, num_frames: int = 12) -> list[tuple[float, np.ndarray]]:
+        """Download evenly spaced HLS (.m3u8) segments in parallel (supports .ts and fMP4 .m4s)."""
+        headers = {"User-Agent": UA}
+        resp = requests.get(m3u8_url, headers=headers, timeout=20)
+        resp.raise_for_status()
+        text = resp.text
+
+        if "#EXT-X-STREAM-INF" in text:
+            variants: list[tuple[int, str]] = []
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            for i, ln in enumerate(lines):
+                if ln.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines) and not lines[i + 1].startswith("#"):
+                    res_m = re.search(r"RESOLUTION=\d+x(\d+)", ln)
+                    bw_m = re.search(r"BANDWIDTH=(\d+)", ln)
+                    score = int(res_m.group(1)) if res_m else (int(bw_m.group(1)) if bw_m else 0)
+                    variants.append((score, urllib.parse.urljoin(m3u8_url, lines[i + 1])))
+            if variants:
+                preferred = [v for v in variants if 480 <= v[0] <= 720]
+                chosen_url = max(preferred, key=lambda x: x[0])[1] if preferred else max(variants, key=lambda x: x[0])[1]
+                m3u8_url = chosen_url
+                text = requests.get(m3u8_url, headers=headers, timeout=20).text
+
+        init_bytes = b""
+        is_fmp4 = False
+        map_m = re.search(r'#EXT-X-MAP:[^\n]*URI="([^"]+)"', text)
+        if map_m:
+            is_fmp4 = True
+            try:
+                init_bytes = requests.get(urllib.parse.urljoin(m3u8_url, map_m.group(1)), headers=headers, timeout=15).content
+            except requests.RequestException:
+                init_bytes = b""
+
+        seg_urls = [
+            urllib.parse.urljoin(m3u8_url, ln.strip())
+            for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if not seg_urls:
+            return []
+
+        n = len(seg_urls)
+        start_i = int(n * 0.05)
+        end_i = max(start_i + 1, int(n * 0.95))
+        step = max(1, (end_i - start_i) // (num_frames + 1))
+        chosen = [(min(n - 1, start_i + step * (i + 1)), seg_urls[min(n - 1, start_i + step * (i + 1))]) for i in range(min(num_frames, n))]
+
+        def _fetch(item: tuple[int, str]) -> tuple[int, bytes]:
+            idx, u = item
+            try:
+                r = requests.get(u, headers=headers, timeout=15)
+                return idx, (r.content if r.status_code == 200 else b"")
+            except requests.RequestException:
+                return idx, b""
+
+        frames: list[tuple[float, np.ndarray]] = []
+        seg_ext = ".mp4" if is_fmp4 else ".ts"
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            fetched = list(pool.map(_fetch, chosen))
+
+        with tempfile.TemporaryDirectory(prefix="entface_hls_") as tmpdir:
+            for idx, raw in fetched:
+                if not raw:
+                    continue
+                seg_path = os.path.join(tmpdir, f"seg_{idx}{seg_ext}")
+                with open(seg_path, "wb") as fh:
+                    if init_bytes:
+                        fh.write(init_bytes)
+                    fh.write(raw)
+                cap = cv2.VideoCapture(seg_path)
+                if cap.isOpened():
+                    ok, fr = cap.read()
+                    if ok and fr is not None:
+                        frames.append((float(idx * 4), fr))
+                    cap.release()
+        return frames
 
     def recognize_online_video(
         self,
@@ -338,7 +514,21 @@ class EntertainmentFaceRecognizer:
         progress_cb: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> list[VideoPersonAppearance]:
-        """Downloads an online video (YouTube, Vimeo, direct URL, etc.) via yt-dlp to temp dir and analyzes it."""
+        """Analyzes an online video (HLS .m3u8 stream, YouTube/Vimeo via yt-dlp, or direct MP4 URL)."""
+        if ".m3u8" in url.lower():
+            log.info("Sampling HLS (.m3u8) stream segments in parallel: %s", url)
+            analyzer = self._ensure_analyzer()
+            frames = self._sample_hls_frames(url, num_frames=14)
+            observations: list[tuple[float, np.ndarray, float]] = []
+            for idx, (ts, frame) in enumerate(frames, start=1):
+                if cancel_check and cancel_check():
+                    break
+                for face in analyzer.get(frame, use_flip_tta=True):
+                    observations.append((ts, face.normed_embedding, face.quality))
+                if progress_cb and frames:
+                    progress_cb(idx, len(frames))
+            return self._cluster_and_match_video_faces(observations)
+
         with tempfile.TemporaryDirectory(prefix="entface_vid_") as tmp_dir:
             out_template = str(Path(tmp_dir) / "video.%(ext)s")
             cmd = [
@@ -355,14 +545,8 @@ class EntertainmentFaceRecognizer:
             files = list(Path(tmp_dir).glob("video.*")) if proc.returncode == 0 else []
 
             if not files:
-                # Direct HTTP download fallback for raw video URLs (.mp4, .webm, .mov, etc.)
                 try:
-                    resp = requests.get(
-                        url,
-                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EntFaceRec/1.0"},
-                        stream=True,
-                        timeout=60,
-                    )
+                    resp = requests.get(url, headers={"User-Agent": UA}, stream=True, timeout=60)
                     ctype = (resp.headers.get("Content-Type") or "").lower()
                     if resp.status_code == 200 and ("video" in ctype or "octet-stream" in ctype):
                         direct_path = Path(tmp_dir) / "video.mp4"
@@ -389,10 +573,10 @@ class EntertainmentFaceRecognizer:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Recognize entertainment industry people in images or videos.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"), help="Data folder (default: ./data).")
-    parser.add_argument("--threshold", type=float, default=0.42, help="Cosine similarity threshold (default: 0.42).")
+    parser.add_argument("--threshold", type=float, default=0.40, help="Cosine similarity threshold (default: 0.40).")
     parser.add_argument("--image", type=str, default=None, help="Path or online URL (http/https) to an image/screenshot.")
     parser.add_argument("--video", type=Path, default=None, help="Path to an offline local video.")
-    parser.add_argument("--url", type=str, default=None, help="Online video URL (YouTube, Vimeo, direct URL).")
+    parser.add_argument("--url", type=str, default=None, help="Online video URL (YouTube, Vimeo, HLS .m3u8, direct MP4).")
     parser.add_argument("--interval", type=float, default=2.0, help="Frame sampling interval in seconds (default: 2.0).")
     args = parser.parse_args()
 
