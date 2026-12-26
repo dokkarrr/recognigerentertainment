@@ -9,12 +9,7 @@ on:
         default: "500"
         type: string
       use_export:
-        description: "Use TMDB Daily Person Export (unlimited global coverage)"
-        required: false
-        default: true
-        type: boolean
-      wikidata_photos:
-        description: "Enable Wikidata P18 photo fallback for missing TMDB portraits"
+        description: "Use TMDB Daily Person Export (public database)"
         required: false
         default: true
         type: boolean
@@ -71,9 +66,6 @@ jobs:
           ARGS="--count ${{ inputs.new_people || '500' }} --download-photos --workers 16"
           if [ "${{ inputs.use_export }}" = "true" ]; then
             ARGS="${ARGS} --use-export"
-          fi
-          if [ "${{ inputs.wikidata_photos }}" = "true" ]; then
-            ARGS="${ARGS} --wikidata-photos"
           fi
           python collector.py ${ARGS}
 

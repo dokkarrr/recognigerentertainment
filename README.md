@@ -6,7 +6,7 @@ Recognize **actors, actresses, directors, writers, producers, and entertainment 
 - Online videos (YouTube, Vimeo, social clips, direct URLs via `yt-dlp`)
 
 ## Project Structure
-- `collector.py` — Collects global entertainment people (all professions & countries) from TMDB Daily Exports / TMDB API with automatic portrait fallback (**TMDB → TMDB Images → IMDb → Wikipedia → Wikidata P18**). Prompts interactively for how many new people to extract, guarantees every saved person has a portrait URL, and writes a compact 4-line JSON format to `data/people.json`.
+- `collector.py` — Collects global entertainment people (all professions & countries) using **TMDB Public API + TMDB Daily Person Export** (public database) only. Prompts interactively for how many new people to extract, requires a TMDB portrait for every saved person, and writes a compact 4-line JSON format to `data/people.json`.
 - `face_indexer.py` — Extracts L2-normalized face embeddings into `data/face_index.npz` + `data/face_index_meta.json`. Automatically downloads missing portraits from `profile_url` and uses **InsightFace (`buffalo_l`)** when installed or falls back automatically to **OpenCV YuNet + SFace** (ONNX).
 - `recognizer.py` — Multi-face recognition engine for images, offline videos, and online video URLs.
 - `gui_app.py` — Dark-themed **PyQt6** desktop GUI with Image, Video (Offline + Online URL), and Database Collector/Indexer tabs.

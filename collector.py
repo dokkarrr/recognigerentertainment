@@ -3,10 +3,10 @@ Entertainment Industry Face Recognition — Global People Collector
 
 Collects ALL entertainment industry professionals from ALL countries
 (actors, actresses, directors, writers, producers, cinematographers, composers, etc.)
-using TMDB Daily Person Exports + TMDB API + optional Wikidata P18 photo fallback.
+using TMDB Daily Person Exports (public database) + TMDB Public API only.
 
 Saves:
-  - data/people.json        : Person metadata (ID, IMDb ID, name, profession, country, works, photo)
+  - data/people.json        : Compact 4-line person metadata (slno, TMDB ID, IMDb ID, name, profession, country, birth, photo)
   - data/faces/{id}.jpg     : Downloaded portrait photos for face recognition indexing
 
 Usage:
@@ -24,11 +24,9 @@ import heapq
 import json
 import logging
 import os
-import re
 import sys
 import threading
 import time
-import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -48,7 +46,6 @@ log = logging.getLogger("entface.collector")
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
 TMDB_EXPORT_URL_TEMPLATE = "https://files.tmdb.org/p/exports/person_ids_{date_str}.json.gz"
-WIKIDATA_SPARQL_URL = "https://query.wikidata.org/sparql"
 
 DEFAULT_TMDB_API_KEY = "2511af6b6a5c81cd5d6998c708120f71"
 DEFAULT_TMDB_READ_ACCESS_TOKEN = (
@@ -377,206 +374,18 @@ class EntertainmentPeopleCollector:
             self._params({"append_to_response": "external_ids,images"}),
         )
 
-    @staticmethod
-    def _norm_name(name: str) -> str:
-        return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", name.lower())).strip()
-
-    @staticmethod
-    def _is_valid_imdb_image(url: str | None) -> bool:
-        if not url or not url.startswith("http"):
-            return False
-        low = url.lower()
-        blocked = ("imdb_fb_logo", "nopicture", "no_photo", "default_avatar", "media-imdb.com/images/g/")
-        return not any(tok in low for tok in blocked)
-
-    def fetch_imdb_photo(self, imdb_id: str | None, name: str) -> tuple[str | None, str | None]:
-        """Fallback: fetches portrait URL from IMDb suggestion API or IMDb name page."""
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EntFaceRec/1.0"}
-        norm_target = self._norm_name(name)
-
-        # 1) IMDb Suggestion API by imdb_id (exact ID match)
-        if imdb_id and imdb_id.startswith("nm"):
-            try:
-                url = f"https://v2.sg.media-imdb.com/suggestion/{imdb_id[0].lower()}/{urllib.parse.quote(imdb_id)}.json"
-                resp = self.client.session.get(url, headers=headers, timeout=12)
-                if resp.status_code == 200:
-                    for item in resp.json().get("d", []):
-                        if item.get("id") == imdb_id:
-                            img = (item.get("i") or {}).get("imageUrl")
-                            if self._is_valid_imdb_image(img):
-                                return img, imdb_id
-            except (requests.RequestException, ValueError):
-                pass
-
-        # 2) IMDb Suggestion API by exact normalized person name
-        clean_q = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-        if clean_q:
-            try:
-                url = f"https://v2.sg.media-imdb.com/suggestion/{clean_q[0]}/{urllib.parse.quote(clean_q)}.json"
-                resp = self.client.session.get(url, headers=headers, timeout=12)
-                if resp.status_code == 200:
-                    for item in resp.json().get("d", []):
-                        item_id = str(item.get("id") or "")
-                        if not item_id.startswith("nm"):
-                            continue
-                        if imdb_id and item_id != imdb_id:
-                            continue
-                        if not imdb_id and self._norm_name(str(item.get("l") or "")) != norm_target:
-                            continue
-                        img = (item.get("i") or {}).get("imageUrl")
-                        if self._is_valid_imdb_image(img):
-                            return img, (imdb_id or item_id)
-            except (requests.RequestException, ValueError):
-                pass
-
-        # 3) IMDb Name Page og:image fallback (only when imdb_id is known)
-        if imdb_id and imdb_id.startswith("nm"):
-            try:
-                resp = self.client.session.get(
-                    f"https://www.imdb.com/name/{imdb_id}/",
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                        ),
-                        "Accept-Language": "en-US,en;q=0.9",
-                    },
-                    timeout=15,
-                )
-                if resp.status_code == 200:
-                    m = re.search(r'<meta\s+property=["\']og:image["\']\s+content=["\']([^"\']+)["\']', resp.text)
-                    if m and self._is_valid_imdb_image(m.group(1)):
-                        return m.group(1), imdb_id
-            except requests.RequestException:
-                pass
-
-        return None, imdb_id
-
-    def fetch_wikipedia_photo(self, name: str) -> str | None:
-        """Fallback: fetches portrait URL from Wikipedia REST page summary."""
-        if not name or name == "Unknown":
+    def resolve_tmdb_portrait_url(self, tmdb_data: dict[str, Any] | None) -> str | None:
+        """Resolves a person's portrait URL strictly from TMDB (profile_path or images.profiles)."""
+        if not tmdb_data:
             return None
-        slug = urllib.parse.quote(name.strip().replace(" ", "_"))
-        url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
-        try:
-            resp = self.client.session.get(
-                url,
-                headers={"User-Agent": "EntFaceRec/1.0 (https://github.com/entertainment-face-recognition)"},
-                timeout=12,
-            )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            if data.get("type") != "standard":
-                return None
-            img = (data.get("originalimage") or data.get("thumbnail") or {}).get("source")
-            if img and img.startswith("http"):
-                return img
-        except (requests.RequestException, ValueError):
-            pass
+        profile_path = tmdb_data.get("profile_path")
+        if profile_path:
+            return f"{TMDB_IMAGE_BASE}{profile_path}"
+        for prof in (tmdb_data.get("images") or {}).get("profiles", []):
+            fp = prof.get("file_path")
+            if fp:
+                return f"{TMDB_IMAGE_BASE}{fp}"
         return None
-
-    def resolve_portrait_url(
-        self,
-        tmdb_data: dict[str, Any] | None,
-        name: str,
-        imdb_id: str | None,
-    ) -> tuple[str | None, str | None, str]:
-        """Resolves a person's portrait URL across TMDB -> TMDB images -> IMDb -> Wikipedia."""
-        if tmdb_data:
-            profile_path = tmdb_data.get("profile_path")
-            if profile_path:
-                return f"{TMDB_IMAGE_BASE}{profile_path}", imdb_id, "tmdb"
-            for prof in (tmdb_data.get("images") or {}).get("profiles", []):
-                fp = prof.get("file_path")
-                if fp:
-                    return f"{TMDB_IMAGE_BASE}{fp}", imdb_id, "tmdb_images"
-
-        imdb_url, resolved_imdb = self.fetch_imdb_photo(imdb_id, name)
-        if imdb_url:
-            return imdb_url, resolved_imdb, "imdb"
-
-        wiki_url = self.fetch_wikipedia_photo(name)
-        if wiki_url:
-            return wiki_url, resolved_imdb, "wikipedia"
-
-        return None, resolved_imdb, "none"
-
-    def fetch_wikidata_photos(
-        self,
-        missing_records: list[dict[str, Any]],
-        batch_size: int = 120,
-    ) -> dict[int, str]:
-        """Fallback: fetches Wikimedia Commons portrait URLs (P18) via Wikidata P4985 (TMDB) or P345 (IMDb)."""
-        found: dict[int, str] = {}
-        if not missing_records:
-            return found
-        log.info("Checking Wikidata P18 photos for %d people still missing portraits...", len(missing_records))
-
-        # Pass 1: by TMDB ID (P4985)
-        tmdb_ids = [int(r["tmdb_id"]) for r in missing_records]
-        for i in range(0, len(tmdb_ids), batch_size):
-            batch = tmdb_ids[i : i + batch_size]
-            values = " ".join(f'"{pid}"' for pid in batch)
-            query = (
-                "SELECT ?tmdb ?img WHERE { "
-                f"VALUES ?tmdb {{ {values} }} "
-                "?item wdt:P4985 ?tmdb ; wdt:P18 ?img . "
-                "}"
-            )
-            try:
-                resp = self.client.session.post(
-                    WIKIDATA_SPARQL_URL,
-                    data={"query": query, "format": "json"},
-                    headers={"Accept": "application/sparql-results+json", "User-Agent": "EntFaceRec/1.0"},
-                    timeout=35,
-                )
-                if resp.status_code == 200:
-                    for row in resp.json().get("results", {}).get("bindings", []):
-                        tid = row.get("tmdb", {}).get("value", "")
-                        img = row.get("img", {}).get("value", "")
-                        if tid.isdigit() and img.startswith("http") and int(tid) not in found:
-                            found[int(tid)] = img
-            except (requests.RequestException, ValueError):
-                pass
-            time.sleep(0.3)
-
-        # Pass 2: by IMDb ID (P345) for any still unresolved
-        imdb_to_tmdb = {
-            str(r["imdb_id"]): int(r["tmdb_id"])
-            for r in missing_records
-            if r.get("imdb_id") and int(r["tmdb_id"]) not in found
-        }
-        imdb_list = list(imdb_to_tmdb.keys())
-        for i in range(0, len(imdb_list), batch_size):
-            batch = imdb_list[i : i + batch_size]
-            values = " ".join(f'"{iid}"' for iid in batch)
-            query = (
-                "SELECT ?imdb ?img WHERE { "
-                f"VALUES ?imdb {{ {values} }} "
-                "?item wdt:P345 ?imdb ; wdt:P18 ?img . "
-                "}"
-            )
-            try:
-                resp = self.client.session.post(
-                    WIKIDATA_SPARQL_URL,
-                    data={"query": query, "format": "json"},
-                    headers={"Accept": "application/sparql-results+json", "User-Agent": "EntFaceRec/1.0"},
-                    timeout=35,
-                )
-                if resp.status_code == 200:
-                    for row in resp.json().get("results", {}).get("bindings", []):
-                        iid = row.get("imdb", {}).get("value", "")
-                        img = row.get("img", {}).get("value", "")
-                        tid = imdb_to_tmdb.get(iid)
-                        if tid is not None and img.startswith("http") and tid not in found:
-                            found[tid] = img
-            except (requests.RequestException, ValueError):
-                pass
-            time.sleep(0.3)
-
-        log.info("Wikidata P18 fallback found %d additional portraits.", len(found))
-        return found
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +397,6 @@ class CollectConfig:
     output_dir: Path
     download_photos: bool
     use_export: bool
-    wikidata_photos: bool
     workers: int
     fix_missing_photos: bool = False
 
@@ -598,67 +406,41 @@ def repair_existing_missing_photos(
     store: PeopleStore,
     download_photos: bool,
 ) -> tuple[int, int]:
-    """Backfills missing profile_url entries via TMDB images/IMDb/Wikipedia/Wikidata and removes unresolvable ones."""
+    """Checks missing profile_url entries via TMDB only and removes any without a TMDB portrait."""
     missing = [rec for rec in store.people.values() if not rec.get("profile_url")]
     if not missing:
         return 0, 0
 
-    log.info("Repairing %d existing people missing profile_url...", len(missing))
+    log.info("Checking %d existing people missing profile_url via TMDB...", len(missing))
     repaired = 0
-    still_missing: list[dict[str, Any]] = []
+    removed = 0
 
     for rec in missing:
         pid = int(rec["tmdb_id"])
         name = rec.get("name") or "Unknown"
-        imdb_id = rec.get("imdb_id")
         tmdb_data: dict[str, Any] | None = None
         try:
             tmdb_data = collector.fetch_person_full(pid)
-            imdb_id = imdb_id or (tmdb_data.get("external_ids") or {}).get("imdb_id") or tmdb_data.get("imdb_id")
         except requests.RequestException:
             pass
 
-        url, resolved_imdb, src = collector.resolve_portrait_url(tmdb_data, name, imdb_id)
+        url = collector.resolve_tmdb_portrait_url(tmdb_data)
         if url:
-            if download_photos:
-                dest = store.faces_dir / f"{pid}.jpg"
-                if not collector.client.download_file(url, dest):
-                    still_missing.append(rec)
-                    continue
+            if download_photos and not collector.client.download_file(url, store.faces_dir / f"{pid}.jpg"):
+                url = None
+
+        if url:
             rec["profile_url"] = url
-            if resolved_imdb:
-                rec["imdb_id"] = resolved_imdb
+            if tmdb_data and not rec.get("imdb_id"):
+                rec["imdb_id"] = (tmdb_data.get("external_ids") or {}).get("imdb_id") or tmdb_data.get("imdb_id")
             store.upsert(rec)
             repaired += 1
-            log.info("  Fixed photo for %s (%d) via %s", name, pid, src)
+            log.info("  Fixed photo for %s (%d) via TMDB", name, pid)
         else:
-            still_missing.append(rec)
-
-    if still_missing:
-        wd_map = collector.fetch_wikidata_photos(still_missing)
-        remaining: list[dict[str, Any]] = []
-        for rec in still_missing:
-            pid = int(rec["tmdb_id"])
-            img_url = wd_map.get(pid)
-            if img_url:
-                if download_photos and not collector.client.download_file(img_url, store.faces_dir / f"{pid}.jpg"):
-                    remaining.append(rec)
-                    continue
-                rec["profile_url"] = img_url
-                store.upsert(rec)
-                repaired += 1
-                log.info("  Fixed photo for %s (%d) via wikidata", rec.get("name"), pid)
-            else:
-                remaining.append(rec)
-        still_missing = remaining
-
-    removed = 0
-    for rec in still_missing:
-        pid = int(rec["tmdb_id"])
-        store.people.pop(pid, None)
-        store._dirty = True
-        removed += 1
-        log.info("  Removed %s (%d): no portrait found from any source", rec.get("name"), pid)
+            store.people.pop(pid, None)
+            store._dirty = True
+            removed += 1
+            log.info("  Removed %s (%d): no TMDB portrait found", name, pid)
 
     store.save()
     return repaired, removed
@@ -697,16 +479,14 @@ def run_collect(cfg: CollectConfig) -> None:
         id_stream = iter(collector.discover_popular(oversample_target, skip_ids))
 
     log.info(
-        "Collecting %d new entertainment people WITH photos (current: %d -> target: %d, workers: %d)...",
+        "Collecting %d new entertainment people WITH TMDB photos (current: %d -> target: %d, workers: %d)...",
         cfg.count,
         start_total,
         start_total + cfg.count,
         cfg.workers,
     )
 
-    stats_lock = threading.Lock()
     ok_count = 0
-    fallback_count = 0
     skipped_no_photo = 0
     failed_count = 0
     photos_downloaded = 0
@@ -723,12 +503,11 @@ def run_collect(cfg: CollectConfig) -> None:
         pob = data.get("place_of_birth")
         country = _extract_country(pob)
         imdb_id = (data.get("external_ids") or {}).get("imdb_id") or data.get("imdb_id")
-
-        profile_url, resolved_imdb, src = collector.resolve_portrait_url(data, name, imdb_id)
+        profile_url = collector.resolve_tmdb_portrait_url(data)
 
         record = {
             "tmdb_id": pid,
-            "imdb_id": resolved_imdb,
+            "imdb_id": imdb_id,
             "name": name,
             "profession": profession,
             "country": country,
@@ -745,7 +524,7 @@ def run_collect(cfg: CollectConfig) -> None:
             if not collector.client.download_file(profile_url, dest):
                 return record, "missing_photo"
 
-        return record, src
+        return record, "tmdb"
 
     try:
         while ok_count < cfg.count:
@@ -763,13 +542,12 @@ def run_collect(cfg: CollectConfig) -> None:
             with ThreadPoolExecutor(max_workers=cfg.workers) as pool:
                 results = list(pool.map(_process_batch_item, batch_pids))
 
-            batch_missing: list[dict[str, Any]] = []
             for rec, status in results:
                 if status == "failed" or rec is None:
                     failed_count += 1
                     continue
                 if status == "missing_photo":
-                    batch_missing.append(rec)
+                    skipped_no_photo += 1
                     continue
                 if ok_count >= cfg.count:
                     break
@@ -777,43 +555,17 @@ def run_collect(cfg: CollectConfig) -> None:
                 ok_count += 1
                 if cfg.download_photos:
                     photos_downloaded += 1
-                if status != "tmdb":
-                    fallback_count += 1
                 if ok_count % 25 == 0 or ok_count == cfg.count:
                     log.info(
-                        "[%d/%d] Collected %s (%s, %s) [%s] | Photos: %d | Removed(no pic): %d",
+                        "[%d/%d] Collected %s (%s, %s) | Photos: %d | Removed(no pic): %d",
                         ok_count,
                         cfg.count,
                         rec["name"],
                         rec["profession"],
                         rec["country"],
-                        status,
                         photos_downloaded,
                         skipped_no_photo,
                     )
-
-            if batch_missing and ok_count < cfg.count:
-                wd_map = collector.fetch_wikidata_photos(batch_missing)
-                for rec in batch_missing:
-                    pid = int(rec["tmdb_id"])
-                    img_url = wd_map.get(pid)
-                    if not img_url:
-                        skipped_no_photo += 1
-                        continue
-                    if ok_count >= cfg.count:
-                        break
-                    if cfg.download_photos:
-                        dest = store.faces_dir / f"{pid}.jpg"
-                        if not collector.client.download_file(img_url, dest):
-                            skipped_no_photo += 1
-                            continue
-                        photos_downloaded += 1
-                    rec["profile_url"] = img_url
-                    store.upsert(rec)
-                    ok_count += 1
-                    fallback_count += 1
-            else:
-                skipped_no_photo += len(batch_missing)
 
             store.save()
     except KeyboardInterrupt:
@@ -833,7 +585,7 @@ def run_collect(cfg: CollectConfig) -> None:
         print(f"  File              : {store.people_path.resolve()}")
         print(f"  Requested         : {cfg.count}")
         print(f"  People before     : {start_total}")
-        print(f"  New collected     : {ok_count} (fallback pics: {fallback_count})")
+        print(f"  New collected     : {ok_count}")
         print(f"  Removed (no pic)  : {total_removed} (existing removed: {existing_removed}, new skipped: {skipped_no_photo})")
         if failed_count:
             print(f"  Failed (API err)  : {failed_count}")
@@ -860,7 +612,7 @@ def _prompt_count(default: int = 200) -> int:
 
 def parse_args() -> CollectConfig:
     parser = argparse.ArgumentParser(
-        description="Collect global entertainment industry people (all professions & countries) + portraits."
+        description="Collect global entertainment industry people using TMDB Public API & Daily Person Export."
     )
     parser.add_argument(
         "--count",
@@ -870,9 +622,8 @@ def parse_args() -> CollectConfig:
     )
     parser.add_argument("--output-dir", type=Path, default=Path("data"), help="Output directory (default: ./data).")
     parser.add_argument("--download-photos", action="store_true", help="Download portrait images into data/faces/.")
-    parser.add_argument("--use-export", action="store_true", help="Use TMDB Daily Person Export (unlimited global coverage).")
-    parser.add_argument("--wikidata-photos", action="store_true", help="Always enabled automatically as portrait fallback.")
-    parser.add_argument("--fix-missing-photos", action="store_true", help="Repair or prune existing people missing profile_url.")
+    parser.add_argument("--use-export", action="store_true", help="Use TMDB Daily Person Export (public database).")
+    parser.add_argument("--fix-missing-photos", action="store_true", help="Check or prune existing people missing profile_url.")
     parser.add_argument("--workers", type=int, default=12, help="Concurrent worker threads (default: 12).")
     args = parser.parse_args()
 
@@ -886,7 +637,6 @@ def parse_args() -> CollectConfig:
         output_dir=args.output_dir,
         download_photos=args.download_photos,
         use_export=args.use_export,
-        wikidata_photos=True,
         workers=max(1, min(32, args.workers)),
         fix_missing_photos=args.fix_missing_photos,
     )
