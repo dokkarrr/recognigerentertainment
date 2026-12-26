@@ -1,0 +1,16 @@
+# Core HTTP & config
+requests>=2.31.0
+python-dotenv>=1.0.1
+numpy>=1.26.0
+Pillow>=10.3.0
+
+# PyQt6 Desktop GUI
+PyQt6>=6.7.0
+
+# Video & Image Processing (offline + online videos)
+opencv-python>=4.9.0
+yt-dlp>=2024.4.9
+
+# State-of-the-art Face Detection & Recognition (ArcFace 512-d)
+insightface>=0.7.3
+onnxruntime>=1.18.0

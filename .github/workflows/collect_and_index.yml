@@ -1,0 +1,110 @@
+name: Collect Global Entertainment People & Build Face Index
+
+on:
+  workflow_dispatch:
+    inputs:
+      new_people:
+        description: "Number of NEW entertainment people (all professions & countries) to collect"
+        required: false
+        default: "500"
+        type: string
+      use_export:
+        description: "Use TMDB Daily Person Export (unlimited global coverage)"
+        required: false
+        default: true
+        type: boolean
+      wikidata_photos:
+        description: "Enable Wikidata P18 photo fallback for missing TMDB portraits"
+        required: false
+        default: true
+        type: boolean
+      build_face_index:
+        description: "Extract 512-D ArcFace face embeddings (data/face_index.npz)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ent-face-collector
+  cancel-in-progress: false
+
+jobs:
+  collect_and_index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Restore cached TMDB export & portrait photos
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/person_ids_export.json.gz
+            data/faces
+          key: ent-faces-${{ github.run_id }}
+          restore-keys: |
+            ent-faces-
+
+      - name: Install headless dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests python-dotenv numpy Pillow opencv-python-headless insightface onnxruntime
+
+      - name: Collect global entertainment people & portraits
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
+        run: |
+          ARGS="--count ${{ inputs.new_people || '500' }} --download-photos --workers 16"
+          if [ "${{ inputs.use_export }}" = "true" ]; then
+            ARGS="${ARGS} --use-export"
+          fi
+          if [ "${{ inputs.wikidata_photos }}" = "true" ]; then
+            ARGS="${ARGS} --wikidata-photos"
+          fi
+          python collector.py ${ARGS}
+
+      - name: Build / update ArcFace embedding index
+        if: ${{ inputs.build_face_index == true }}
+        run: |
+          python face_indexer.py
+
+      - name: Commit & push updated people.json & face index
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data/people.json
+          if [ -f data/face_index_meta.json ]; then
+            git add data/face_index_meta.json
+          fi
+          if [ -f data/face_index.npz ]; then
+            SIZE_MB=$(du -m data/face_index.npz | cut -f1)
+            if [ "${SIZE_MB}" -lt 95 ]; then
+              git add data/face_index.npz
+            else
+              echo "data/face_index.npz is ${SIZE_MB}MB (>95MB); skipping git commit (upload as Release asset instead)."
+            fi
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          PEOPLE_COUNT=$(python -c "import json; print(len(json.load(open('data/people.json', encoding='utf-8'))))")
+          git commit -m "Update entertainment face database (${PEOPLE_COUNT} people) [skip ci]"
+          git push

@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Large caches & downloaded media
+data/*.gz
+data/*.tmp
+data/faces/
+data/models/
+data/temp_videos/
+*.onnx
+
+# OS
+.DS_Store
+Thumbs.db

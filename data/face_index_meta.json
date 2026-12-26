@@ -1,0 +1,7 @@
+{
+  "backend": "opencv_sface",
+  "model": "yunet+sface",
+  "embedding_dim": 128,
+  "indexed_people": 1098,
+  "total_people_in_db": 11381
+}
