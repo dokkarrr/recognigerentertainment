@@ -62,6 +62,8 @@ class VideoPersonAppearance:
     best_confidence: float
     appearances: int
     timestamps_sec: list[float] = field(default_factory=list)
+    profile_url: str | None = None
+    local_photo: str | None = None
     top_works: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -183,6 +185,8 @@ class EntertainmentFaceRecognizer:
             tid, score = self.match_embedding(face.normed_embedding)
             if tid is not None and tid in self.people_by_id:
                 p = self.people_by_id[tid]
+                face_file = self.data_dir / "faces" / f"{tid}.jpg"
+                local_photo = p.get("local_photo") or (str(face_file) if face_file.exists() else None)
                 matches.append(
                     FaceMatch(
                         tmdb_id=tid,
@@ -193,7 +197,7 @@ class EntertainmentFaceRecognizer:
                         confidence=round(score * 100.0, 1),
                         bbox=(x1, y1, x2, y2),
                         profile_url=p.get("profile_url"),
-                        local_photo=p.get("local_photo"),
+                        local_photo=local_photo,
                         top_works=p.get("top_works", []),
                     )
                 )
@@ -308,6 +312,8 @@ class EntertainmentFaceRecognizer:
                                 best_confidence=m.confidence,
                                 appearances=1,
                                 timestamps_sec=[ts],
+                                profile_url=m.profile_url,
+                                local_photo=m.local_photo,
                                 top_works=m.top_works,
                             )
                         else:
@@ -397,17 +403,29 @@ def main() -> None:
         if not matches:
             print("No faces detected in this image.")
         for i, m in enumerate(matches, start=1):
-            print(f"[{i}] {m.name} | {m.profession} | {m.country} | {m.confidence:.1f}% | TMDB: {m.tmdb_id} | IMDb: {m.imdb_id}")
+            db_img = m.local_photo or m.profile_url or "N/A"
+            print(
+                f"[{i}] {m.name} | {m.profession} | {m.country} | {m.confidence:.1f}% | "
+                f"TMDB: {m.tmdb_id} | IMDb: {m.imdb_id} | DB Photo: {db_img}"
+            )
     elif args.video:
         people = rec.recognize_video_file(args.video, sample_interval_sec=args.interval)
         for i, p in enumerate(people, start=1):
             ts_str = ", ".join(format_timestamp(t) for t in p.timestamps_sec[:6])
-            print(f"[{i}] {p.name} ({p.profession}, {p.country}) | {p.best_confidence:.1f}% | Frames: {p.appearances} | At: {ts_str}")
+            db_img = p.local_photo or p.profile_url or "N/A"
+            print(
+                f"[{i}] {p.name} ({p.profession}, {p.country}) | {p.best_confidence:.1f}% | "
+                f"Frames: {p.appearances} | At: {ts_str} | DB Photo: {db_img}"
+            )
     elif args.url:
         people = rec.recognize_online_video(args.url, sample_interval_sec=args.interval)
         for i, p in enumerate(people, start=1):
             ts_str = ", ".join(format_timestamp(t) for t in p.timestamps_sec[:6])
-            print(f"[{i}] {p.name} ({p.profession}, {p.country}) | {p.best_confidence:.1f}% | Frames: {p.appearances} | At: {ts_str}")
+            db_img = p.local_photo or p.profile_url or "N/A"
+            print(
+                f"[{i}] {p.name} ({p.profession}, {p.country}) | {p.best_confidence:.1f}% | "
+                f"Frames: {p.appearances} | At: {ts_str} | DB Photo: {db_img}"
+            )
     else:
         parser.print_help()
 
